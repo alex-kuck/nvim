@@ -286,7 +286,7 @@ end
 local function show_kotlin_code_action_capabilities(bufnr)
   local lines = {}
   for _, client in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
-    if client.name == "kotlin_lsp" or client.name == "kotlin_language_server" then
+    if client.name == "intellij" then
       local provider = client.server_capabilities.codeActionProvider
       if provider == nil then
         table.insert(lines, string.format("%s: code actions not supported", client.name))
@@ -632,6 +632,74 @@ local function jump_between_kotlin_source_and_test()
   end)
 end
 
+local function run_intellij_test_class()
+  local node = vim.treesitter.get_node()
+  while node and node:type() ~= "class_declaration" do
+    node = node:parent()
+  end
+
+  if node then
+    for child in node:iter_children() do
+      if child:type() == "type_identifier" then
+        -- IntelliJ selects the class lens when the cursor is on the class name.
+        local row, col = child:start()
+        local view = vim.fn.winsaveview()
+        vim.api.nvim_win_set_cursor(0, { row + 1, col })
+        local ok, err = pcall(vim.cmd.IntellijLspTest)
+        vim.fn.winrestview(view)
+        if not ok then
+          vim.notify(tostring(err), vim.log.levels.ERROR)
+        end
+        return
+      end
+    end
+  end
+
+  vim.notify("Place the cursor inside a Kotlin test class", vim.log.levels.WARN)
+end
+
+local function attach_kotlin_keymaps(bufnr)
+  local map = function(mode, lhs, rhs, desc)
+    vim.keymap.set(mode, lhs, rhs, { buffer = bufnr, desc = desc })
+  end
+
+  -- Kotlin-focused code action entry points for quick refactor/quickfix discovery.
+  map({ "n", "x" }, "<leader>ca", code_action_with_kind(nil), "Code Action")
+  map({ "n", "x" }, "<leader>cR", code_action_with_kind("refactor"), "Refactor Actions")
+  map({ "n", "x" }, "<leader>cQ", code_action_with_kind("quickfix"), "Quick Fix Actions")
+  map({ "n", "x" }, "<leader>cS", code_action_with_kind("source"), "Source Actions")
+  -- Keep this outside <leader>ca* so it does not conflict with code-action mappings.
+  map("n", "<leader>ck", add_kotlin_import_alias, "Kotlin Add Import Alias")
+  -- IntelliJ-like jump between implementation and related test files.
+  map("n", "<leader>ct", jump_between_kotlin_source_and_test, "Kotlin Toggle Test File")
+  map("n", "<leader>tr", vim.cmd.IntellijLspTest, "Run Nearest Test (IntelliJ)")
+  map("n", "<leader>tt", run_intellij_test_class, "Run Test Class (IntelliJ)")
+
+  -- Kotlin capability probe to verify what action kinds the server advertises.
+  if not vim.b[bufnr].kotlin_lsp_commands_registered then
+    vim.api.nvim_buf_create_user_command(bufnr, "KotlinLspCodeActionsInfo", function()
+      show_kotlin_code_action_capabilities(bufnr)
+    end, {
+      desc = "Show Kotlin LSP code action capabilities",
+    })
+    vim.api.nvim_buf_create_user_command(bufnr, "KotlinAddImportAlias", function()
+      add_kotlin_import_alias()
+    end, {
+      desc = "Add alias to Kotlin import and rewrite file usages",
+    })
+    vim.api.nvim_buf_create_user_command(bufnr, "KotlinToggleTestFile", function()
+      jump_between_kotlin_source_and_test()
+    end, {
+      desc = "Jump between Kotlin source and corresponding test files",
+    })
+    vim.b[bufnr].kotlin_lsp_commands_registered = true
+  end
+
+  map("n", "<leader>cI", function()
+    show_kotlin_code_action_capabilities(bufnr)
+  end, "Kotlin Code Action Info")
+end
+
 return {
   {
     "mfussenegger/nvim-jdtls",
@@ -743,8 +811,6 @@ return {
         "java-debug-adapter",
         "java-test",
         "google-java-format",
-        -- JetBrains kotlin-lsp tracks modern Kotlin metadata versions better.
-        "kotlin-lsp",
         "ktlint",
       })
     end,
@@ -754,70 +820,42 @@ return {
     "neovim/nvim-lspconfig",
     opts = {
       servers = {
-        -- Disable fwcd server: it often lags Kotlin metadata compatibility.
+        -- IntelliJ manages its own client; keep Mason from attaching either older Kotlin server.
         kotlin_language_server = false,
-        -- Kotlin LSP for controllers/services when editing under /service.
-        kotlin_lsp = {
-          -- Keep root detection Gradle-first so /ui is not indexed with /service.
-          root_markers = {
-            "settings.gradle.kts",
-            "settings.gradle",
-            "build.gradle.kts",
-            "build.gradle",
-            "gradle.properties",
-            ".git",
-          },
-          single_file_support = false,
-          settings = {
-            kotlin = {
-              inlayHints = {
-                typeHints = true,
-                parameterHints = true,
-              },
-            },
-          },
-          on_attach = function(_, bufnr)
-            local map = function(mode, lhs, rhs, desc)
-              vim.keymap.set(mode, lhs, rhs, { buffer = bufnr, desc = desc })
-            end
-
-            -- Kotlin-focused code action entry points for quick refactor/quickfix discovery.
-            map({ "n", "x" }, "<leader>ca", code_action_with_kind(nil), "Code Action")
-            map({ "n", "x" }, "<leader>cR", code_action_with_kind("refactor"), "Refactor Actions")
-            map({ "n", "x" }, "<leader>cQ", code_action_with_kind("quickfix"), "Quick Fix Actions")
-            map({ "n", "x" }, "<leader>cS", code_action_with_kind("source"), "Source Actions")
-            -- Keep this outside <leader>ca* so it does not conflict with code-action mappings.
-            map("n", "<leader>ck", add_kotlin_import_alias, "Kotlin Add Import Alias")
-            -- IntelliJ-like jump between implementation and related test files.
-            map("n", "<leader>ct", jump_between_kotlin_source_and_test, "Kotlin Toggle Test File")
-
-            -- Kotlin capability probe to verify what action kinds the server advertises.
-            if not vim.b[bufnr].kotlin_lsp_commands_registered then
-              vim.api.nvim_buf_create_user_command(bufnr, "KotlinLspCodeActionsInfo", function()
-                show_kotlin_code_action_capabilities(bufnr)
-              end, {
-                desc = "Show Kotlin LSP code action capabilities",
-              })
-              vim.api.nvim_buf_create_user_command(bufnr, "KotlinAddImportAlias", function()
-                add_kotlin_import_alias()
-              end, {
-                desc = "Add alias to Kotlin import and rewrite file usages",
-              })
-              vim.api.nvim_buf_create_user_command(bufnr, "KotlinToggleTestFile", function()
-                jump_between_kotlin_source_and_test()
-              end, {
-                desc = "Jump between Kotlin source and corresponding test files",
-              })
-              vim.b[bufnr].kotlin_lsp_commands_registered = true
-            end
-
-            map("n", "<leader>cI", function()
-              show_kotlin_code_action_capabilities(bufnr)
-            end, "Kotlin Code Action Info")
-          end,
-        },
+        kotlin_lsp = false,
       },
     },
+  },
+
+  {
+    "JetBrains/intellij-lsp.nvim",
+    -- Start on a Kotlin buffer so opening a Java-only project still uses the existing JDTLS setup.
+    ft = "kotlin",
+    opts = {
+      filetypes = { "kotlin" },
+      colorscheme = false,
+      keymaps = false,
+      single_key_select = false,
+      -- Keep blink.cmp as the completion UI.
+      autotrigger = false,
+      word_triggers = false,
+      enter_accepts_completion = false,
+      completeopt = false,
+    },
+    config = function(_, opts)
+      local group = vim.api.nvim_create_augroup("KotlinIntellijLsp", { clear = true })
+      vim.api.nvim_create_autocmd("LspAttach", {
+        group = group,
+        desc = "Keep the existing Kotlin shortcuts on IntelliJ LSP buffers",
+        callback = function(args)
+          local client = vim.lsp.get_client_by_id(args.data.client_id)
+          if client and client.name == "intellij" and vim.bo[args.buf].filetype == "kotlin" then
+            attach_kotlin_keymaps(args.buf)
+          end
+        end,
+      })
+      require("intellij-lsp").setup(opts)
+    end,
   },
 
   {
